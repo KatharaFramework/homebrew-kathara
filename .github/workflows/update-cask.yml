@@ -1,0 +1,179 @@
+# Updates Casks/kathara.rb to a new Kathara release and commits directly to main.
+#
+# Triggered by a webhook (repository_dispatch) sent when a stable Kathara release is published:
+#
+#   POST https://api.github.com/repos/KatharaFramework/homebrew-kathara/dispatches
+#   { "event_type": "kathara-release", "client_payload": { "version": "X.Y.Z" } }
+#
+# The caller's token needs "Contents: read & write" on this repository (fine-grained PAT or GitHub App).
+# It can be re-run manually via the Actions tab.
+#
+# Both signed macOS installers (arm64, x86_64) are downloaded and hashed here; when the release publishes a SHA256SUMS file, the hashes are cross-checked against it.
+name: update-cask
+
+on:
+  repository_dispatch:
+    types: [kathara-release]
+  # Manual re-run: Actions -> update-cask -> Run workflow, enter a version.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Kathara release version (X.Y.Z)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Never let two updates race on main.
+concurrency:
+  group: update-cask
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: KatharaFramework/Kathara
+  CASK: Casks/kathara.rb
+
+jobs:
+
+  update:
+    name: Update cask
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the commit to main
+    steps:
+      - name: Resolve version
+        id: rel
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            version="$PAYLOAD_VERSION"
+          else
+            version="$INPUT_VERSION"
+          fi
+
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$version' is not a valid X.Y.Z version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $version"
+
+      - name: Check upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          info="$(gh api "repos/$UPSTREAM_REPO/releases/tags/$VERSION" \
+                    --jq '[.draft, .prerelease] | @tsv' 2>/dev/null || echo "error")"
+          if [ "$info" = "error" ]; then
+            echo "::error::release '$VERSION' not found in $UPSTREAM_REPO"
+            exit 1
+          fi
+          read -r draft prerelease <<< "$info"
+          if [ "$draft" = "true" ] || [ "$prerelease" = "true" ]; then
+            echo "::error::release '$VERSION' is a draft or prerelease; the cask only tracks stable releases"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          ref: main
+
+      - name: Refuse downgrades
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          current="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$CASK")"
+          if [ -z "$current" ]; then
+            echo "::error file=$CASK::could not read the current version"
+            exit 1
+          fi
+          # Equal is allowed (re-run to refresh the checksums); lower is not.
+          if [ "$(printf '%s\n%s\n' "$VERSION" "$current" | sort -V | tail -1)" != "$VERSION" ]; then
+            echo "::error::version $VERSION is lower than the cask's current version $current"
+            exit 1
+          fi
+          echo "Current cask version: $current"
+
+      - name: Download installers and compute checksums
+        id: sha
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/$UPSTREAM_REPO/releases/download/$VERSION"
+          dir="$(mktemp -d)"
+
+          for arch in arm64 x86_64; do
+            name="Kathara-macos-installer-$arch-$VERSION-signed.pkg"
+            curl -fsSL --retry 5 --retry-all-errors -o "$dir/$name" "$base/$name"
+            sum="$(sha256sum "$dir/$name" | cut -d' ' -f1)"
+            echo "$arch=$sum" >> "$GITHUB_OUTPUT"
+            echo "$sum  $name"
+          done
+
+          # Cross-check with the checksums published on the release, when present.
+          if curl -fsSL --retry 5 --retry-all-errors -o "$dir/SHA256SUMS" "$base/SHA256SUMS"; then
+            (cd "$dir" && grep -E 'Kathara-macos-installer-(arm64|x86_64)-.*-signed\.pkg$' SHA256SUMS | sha256sum -c -)
+          else
+            echo "::warning::release $VERSION has no SHA256SUMS; skipping the cross-check"
+          fi
+
+      - name: Update cask
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          SHA_ARM: ${{ steps.sha.outputs.arm64 }}
+          SHA_INTEL: ${{ steps.sha.outputs.x86_64 }}
+        run: |
+          set -euo pipefail
+          # Rewrite the version line, and the sha256 line inside each CPU block.
+          awk -v ver="$VERSION" -v arm="$SHA_ARM" -v intel="$SHA_INTEL" '
+            /^  version "/              { sub(/"[^"]*"/, "\"" ver "\"") }
+            /Hardware::CPU\.arm\?/      { block = "arm" }
+            /Hardware::CPU\.intel\?/    { block = "intel" }
+            /^  end$/                   { block = "" }
+            /^ +sha256 "/ && block == "arm"   { sub(/"[^"]*"/, "\"" arm "\"") }
+            /^ +sha256 "/ && block == "intel" { sub(/"[^"]*"/, "\"" intel "\"") }
+            { print }
+          ' "$CASK" > "$CASK.new"
+          mv "$CASK.new" "$CASK"
+
+          # Every value must have landed exactly once.
+          for v in "version \"$VERSION\"" "sha256 \"$SHA_ARM\"" "sha256 \"$SHA_INTEL\""; do
+            if [ "$(grep -cF "$v" "$CASK")" -ne 1 ]; then
+              echo "::error file=$CASK::'$v' not found exactly once after the update"
+              exit 1
+            fi
+          done
+          ruby -c "$CASK"
+          git diff -- "$CASK"
+
+      - name: Commit and push to main
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- "$CASK"; then
+            echo "::notice::cask already at $VERSION with the same checksums; nothing to commit"
+            exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CASK"
+          git commit -m "Update Kathara version to $VERSION"
+          git push origin HEAD:main
+
+          {
+            echo "### Homebrew cask updated"
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Commit: $(git rev-parse --short HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
